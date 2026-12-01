@@ -4,13 +4,18 @@ Kept here whole, newest notes as they were. Write new intentions here.
 
 ## Work Plan
 
-### Conformance timing claim (#406) — CONTENT CORRECTED 2026-12-01
+### Conformance timing claim (#406) — DONE 2026-12-01
 - [x] Removed the unmeasured "about 20 minutes" chunk duration from
   `docs/conformance.md`. Kept the timeout defaults and MANIFEST behavior that
   `test/conformance/run.sh`, `vm.sh`, and `fetch.sh` establish; logged in
   CHANGELOG.md.
-- [ ] Verify the pushed change with one build and one test round, then close
-  #406 with the evidence.
+- [x] `sc-build-5324f9abbd` passed at 3b7ed46 (`cargo test --locked` and
+  `cargo check --locked --all-targets`). The `short` test round at that commit
+  ran on pvetest1 (139c26d859), pvetest2 (6b3d725293), and pvetest3
+  (149a88cd83): each passed 4/5; each failed only `namespace-provisioned`
+  because its default ServiceAccount was absent after 30 s (existing #401).
+  The scripts confirm the timeout defaults and MANIFEST contents; the
+  unsupported duration estimate is gone.
 
 ### Image triggers (#386, sc#162) — CODE DONE, WAITING on rigs 838045bbdd 2026-11-25
 Ported from openshift-controller-manager `pkg/image/trigger` (annotations,
