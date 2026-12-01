@@ -2,6 +2,9 @@
 
 ## Unreleased — turbomode (runtime acceptance pending)
 
+### 2026-12-01
+- **docs:** Remove the unmeasured conformance chunk duration estimate; keep the timeout defaults and MANIFEST description verified against the scripts (#406).
+
 ### 2026-11-26
 - **build:** The control-plane goldens build here (#403, stormcentral#1836: stage mode retired). `deploy/build-golden.sh <rustkube-apiserver|rustkube-controller-manager|rustkube-scheduler> OUT` (stormcentral's `tree` contract, execs `deploy/build-image.sh`) writes each golden's tree from this checkout. Each tree holds `usr/bin/kube-<component>` (static musl, `--locked`, release profile), the stormdbase mount points with `/stormd` linked to the release's stormd at `/.stormd` (stormcentral#1628 phase 3) and stormd's applets, and a default `etc/stormd/config.toml`: only the component's own `[[process]]` and API probe, with the stage's flags. The apiserver's tree also gets an empty `etc/kubernetes/manifests.d`. Per the master's option A, stormcos's 67 cluster manifests, the node's stormcert mints and server config, the static pod specs and stormcert's binaries are not in these images: they move to stormcos's content golden and stormcert's own, and the stage keeps building the goldens nodes run until that half exists. GOLDEN_ARCH x86_64, or aarch64 via cargo-zigbuild. `deploy/check-image.sh [stormcos checkout]` builds and inspects the three trees, checks that two builds of a commit give the same bytes, and runs stormcos's `gen-static-pod.py` on each, comparing the command and args with the stage recipe's
 

@@ -65,9 +65,8 @@ may differ from those runs for that reason alone.
 
 `RK_PORT_OFFSET` moves each rig's ports so chunks run side by side, and
 `RK_SUITE_TIMEOUT` (`run.sh`'s default `100m`, `vm.sh`'s `45m`) cuts off specs
-that hang; a chunk's real work is done in about 20 minutes. The `MANIFEST`
-names the goldens and every binary's sha256, so a result names exactly what
-it tested.
+that hang. The `MANIFEST` names the goldens and every binary's sha256, so a
+result names exactly what it tested.
 
 To chase one failure, focus on it and set `RK_LOG_GREP` to a regex: the
 matching apiserver and controller-manager log lines are printed at the end.

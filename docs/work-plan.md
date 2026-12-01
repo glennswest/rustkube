@@ -4,12 +4,13 @@ Kept here whole, newest notes as they were. Write new intentions here.
 
 ## Work Plan
 
-### Conformance timing claim (#406) — IN PROGRESS 2026-12-01
-- Remove the unmeasured "about 20 minutes" chunk duration from
-  `docs/conformance.md`. Keep the timeout defaults and MANIFEST behavior that
-  `test/conformance/run.sh`, `vm.sh`, and `fetch.sh` establish.
-- Update the changelog, then verify the pushed documentation change with one
-  build and one test round before closing #406.
+### Conformance timing claim (#406) — CONTENT CORRECTED 2026-12-01
+- [x] Removed the unmeasured "about 20 minutes" chunk duration from
+  `docs/conformance.md`. Kept the timeout defaults and MANIFEST behavior that
+  `test/conformance/run.sh`, `vm.sh`, and `fetch.sh` establish; logged in
+  CHANGELOG.md.
+- [ ] Verify the pushed change with one build and one test round, then close
+  #406 with the evidence.
 
 ### Image triggers (#386, sc#162) — CODE DONE, WAITING on rigs 838045bbdd 2026-11-25
 Ported from openshift-controller-manager `pkg/image/trigger` (annotations,
