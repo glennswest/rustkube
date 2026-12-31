@@ -5,6 +5,7 @@
 //! indexed per-object workers and cache reads are tracked in #146. Timers
 //! represent semantic deadlines or failure recovery, not successful idle work.
 
+pub mod apidiscovery;
 pub mod attachdetach;
 pub mod availability;
 pub mod backoff;

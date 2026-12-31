@@ -25,11 +25,16 @@
 //! and a collector that has never heard of a VMI would delete that pod every
 //! pass. Ownership is now only acted on for kinds actually observed, so an
 //! owner we cannot see is a reason to leave its children alone.
+//!
+//! Aggregated APIs (an APIService with a backend) are not walked: whether
+//! their server answers must not decide whether anything here is collected
+//! (#407), and their objects need not carry the uid a watch is keyed by. An
+//! object one of their kinds owns is left alone, as with any unseen owner.
 
+use crate::apidiscovery::{self, Changes, Discovered};
 use crate::owned::{self, Controller, Dependency, Deps};
 use crate::runner::ApiClient;
 use apimachinery::informer::{Index, Key};
-use apimachinery::workqueue::WorkQueue;
 use futures::{stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -128,26 +133,19 @@ impl GarbageCollector {
     }
 
     pub async fn run(&self) {
-        let changed = WorkQueue::new();
-        let wake = changed.clone();
-        let _discovery = self.api.informers.subscribe(
-            &self.api.client,
-            format!(
-                "{}/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
-                self.api.base_url
-            ),
-            move |_, _| {
-                wake.add(());
-            },
-        );
+        let changes = Changes::follow(&self.api);
         let events = Events(self);
         let run = async {
             loop {
-                let resources = Arc::new(self.discover().await);
-                if resources.is_empty() {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    continue;
-                }
+                let discovered = match apidiscovery::discover(&self.api).await {
+                    Ok(d) => d,
+                    Err(error) => {
+                        warn!(%error, "gc: discovery failed; nothing is collected until it answers");
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        continue;
+                    }
+                };
+                let resources = Arc::new(walked(&discovered));
                 let workers: Vec<_> = resources
                     .iter()
                     .map(|resource| Collection {
@@ -163,42 +161,11 @@ impl GarbageCollector {
                     .collect();
                 tokio::select! {
                     _ = active.next() => {},
-                    work = changed.next() => { drop(work); },
+                    _ = changes.differs(&self.api, &discovered) => {},
                 }
             }
         };
         tokio::join!(run, owned::run(&self.api, &events));
-    }
-
-    /// Every listable, deletable resource the apiserver serves — built-ins and
-    /// custom resources alike.
-    async fn discover(&self) -> Vec<Resource> {
-        let mut out = Vec::new();
-        match self.api.list("/api/v1").await {
-            Ok(core) => out.extend(parse_resource_list("v1", &core)),
-            Err(_) => return Vec::new(),
-        }
-        let groups = match self.api.list("/apis").await {
-            Ok(g) => g,
-            Err(_) => return Vec::new(),
-        };
-        let mut versions: Vec<String> = Vec::new();
-        for group in groups["groups"].as_array().cloned().unwrap_or_default() {
-            // The preferred version is the one clients use, so it is the one
-            // whose objects exist.
-            if let Some(gv) = group["preferredVersion"]["groupVersion"].as_str() {
-                versions.push(gv.to_string());
-            } else if let Some(gv) = group["versions"][0]["groupVersion"].as_str() {
-                versions.push(gv.to_string());
-            }
-        }
-        for gv in versions {
-            match self.api.list(&format!("/apis/{gv}")).await {
-                Ok(list) => out.extend(parse_resource_list(&gv, &list)),
-                Err(_) => return Vec::new(),
-            }
-        }
-        out
     }
 
     /// Foreground and orphan deletion: the two policies that hold an object
@@ -445,6 +412,12 @@ impl GarbageCollector {
     }
 }
 
+/// Every listable, deletable resource the apiserver serves itself —
+/// built-ins and custom resources alike.
+fn walked(discovered: &Discovered) -> Vec<Resource> {
+    discovered.local.iter().flat_map(|(gv, list)| parse_resource_list(gv, list)).collect()
+}
+
 /// Pull the walkable resources out of an `APIResourceList`.
 ///
 /// Subresources (`pods/status`) are not objects, and a resource the server
@@ -544,6 +517,32 @@ mod tests {
             got[0].list_path(),
             "/apis/cilium.io/v2/ciliumnetworkpolicies"
         );
+    }
+
+    /// #407: `image.openshift.io` answered 503 and nothing in the cluster
+    /// was collected. An orphan delete completes with a backend down.
+    #[tokio::test]
+    async fn an_orphan_delete_completes_while_an_aggregated_api_is_down() {
+        use crate::apidiscovery::tests::{cluster, start, until};
+        let fake = cluster();
+        let deployment = "/apis/apps/v1/namespaces/a/deployments/web";
+        let replicaset = "/apis/apps/v1/namespaces/a/replicasets/web-1";
+        {
+            let mut f = fake.lock().unwrap();
+            f.down.push("/apis/stub.example.com".into());
+            f.objects.insert(deployment.into(), json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {
+                "name": "web", "namespace": "a", "uid": "d", "resourceVersion": "1",
+                "deletionTimestamp": "2026-12-01T00:00:00Z", "finalizers": ["orphan"]}}));
+            f.objects.insert(replicaset.into(), json!({"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {
+                "name": "web-1", "namespace": "a", "uid": "r", "resourceVersion": "1",
+                "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "web", "uid": "d", "controller": true}]}}));
+        }
+        let (api, server) = start(&fake).await;
+        let gc = tokio::spawn(async move { GarbageCollector::new(api).run().await });
+        until(&fake, "the orphan finalizer cleared", |f| f.objects[deployment]["metadata"]["finalizers"] == json!([])).await;
+        assert_eq!(fake.lock().unwrap().objects[replicaset]["metadata"]["ownerReferences"], json!([]));
+        gc.abort();
+        server.abort();
     }
 }
 

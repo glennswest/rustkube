@@ -2,14 +2,25 @@
 //!
 //! Ensures default ServiceAccount exists in each namespace.
 //! Handles namespace deletion by cleaning up resources.
+//!
+//! The two do not wait on each other: provisioning needs no discovery (#401).
+//! Termination empties what this apiserver stores whatever the aggregated
+//! APIs' backends are doing, then reads and empties the aggregated APIs, and
+//! finalizes only when every one of them answered and held nothing: with a
+//! backend down the namespace is emptied and stays `Terminating`, as
+//! upstream's does (#400).
 
+use crate::apidiscovery::{self, Changes, Discovered};
 use crate::owned::{self, Controller, Dependency, Deps};
 use crate::runner::ApiClient;
 use apimachinery::informer::Index;
-use apimachinery::workqueue::WorkQueue;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tracing::{debug, info};
+use std::time::Duration;
+use tracing::{debug, info, warn};
+
+/// Aggregated objects are not watched, so nothing announces that they went.
+const AGGREGATED_RECHECK: Duration = Duration::from_secs(5);
 
 pub struct NamespaceController {
     api: Arc<ApiClient>,
@@ -20,87 +31,86 @@ impl NamespaceController {
         Self { api }
     }
 
-    /// Discovery changes replace the bounded worker scopes. Default SA
-    /// provisioning has its own pool, independent of slow namespace teardown.
+    /// Default SA provisioning has its own pool, independent of discovery and
+    /// of slow namespace teardown.
     pub async fn run(&self) {
-        let changed = WorkQueue::new();
-        let wake = changed.clone();
-        let _discovery = self.api.informers.subscribe(
-            &self.api.client,
-            format!(
-                "{}/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
-                self.api.base_url
-            ),
-            move |_, _| {
-                wake.add(());
-            },
-        );
+        let provision = Provision(self);
+        tokio::join!(owned::run(&self.api, &provision), self.terminate());
+    }
+
+    /// Discovery changes replace the bounded worker scope.
+    async fn terminate(&self) {
+        let changes = Changes::follow(&self.api);
         loop {
-            let resources = match self.discover_namespaced_resources().await {
-                Ok(resources) => resources,
+            let discovered = match apidiscovery::discover(&self.api).await {
+                Ok(d) => d,
                 Err(error) => {
-                    tracing::warn!(%error,"namespace discovery failed; no cleanup authorized");
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    warn!(%error, "namespace discovery failed; no cleanup authorized");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
             };
-            let provision = Provision(self);
             let terminate = Terminate {
                 controller: self,
-                resources,
+                resources: namespaced(&discovered),
+                aggregated: discovered.aggregated.clone(),
             };
             tokio::select! {
-                _ = async { tokio::join!(owned::run(&self.api,&provision),owned::run(&self.api,&terminate)); } => {},
-                work = changed.next() => { drop(work); },
+                _ = owned::run(&self.api, &terminate) => {},
+                _ = changes.differs(&self.api, &discovered) => {},
             }
         }
     }
+}
 
-    /// Discover every namespaced (non-subresource) API resource from the
-    /// apiserver's discovery documents, so termination purges CRDs and built-ins
-    /// alike. Returns `(api_root, resource)` pairs, e.g. `("/apis/apps/v1",
-    /// "deployments")`.
-    async fn discover_namespaced_resources(&self) -> anyhow::Result<Vec<(String, String)>> {
-        let mut out = Vec::new();
-        self.collect_namespaced("/api/v1", &mut out).await?;
-        let groups = self.api.list("/apis").await?;
-        let groups = groups["groups"]
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("invalid discovery groups"))?;
-        for group in groups {
-            if let Some(gv) = group["preferredVersion"]["groupVersion"].as_str() {
-                self.collect_namespaced(&format!("/apis/{gv}"), &mut out)
-                    .await?;
-            }
-        }
-        Ok(out)
-    }
+/// Every namespaced (non-subresource) resource this apiserver serves itself,
+/// so termination purges CRDs and built-ins alike. `(api_root, resource)`
+/// pairs, e.g. `("/apis/apps/v1", "deployments")`.
+fn namespaced(discovered: &Discovered) -> Vec<(String, String)> {
+    discovered.local.iter().flat_map(|(gv, doc)| namespaced_in(gv, doc)).collect()
+}
 
-    async fn collect_namespaced(
-        &self,
-        api_root: &str,
-        out: &mut Vec<(String, String)>,
-    ) -> anyhow::Result<()> {
-        let doc = self.api.list(api_root).await?;
-        let resources = doc["resources"]
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("invalid discovery resources"))?;
-        for resource in resources {
-            let name = resource["name"].as_str().unwrap_or("");
-            let verbs = resource["verbs"].as_array();
-            let can_list = verbs.is_some_and(|v| v.iter().any(|s| s == "list"));
-            let can_delete = verbs.is_some_and(|v| v.iter().any(|s| s == "delete"));
-            if resource["namespaced"].as_bool() == Some(true)
-                && !name.is_empty()
-                && !name.contains('/')
-                && can_list
-                && can_delete
-            {
-                out.push((api_root.to_string(), name.to_string()));
+fn namespaced_in(group_version: &str, doc: &Value) -> Vec<(String, String)> {
+    let can = |r: &Value, verb: &str| r["verbs"].as_array().is_some_and(|v| v.iter().any(|s| s == verb));
+    doc["resources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["namespaced"] == true && can(r, "list") && can(r, "delete"))
+        .filter_map(|r| r["name"].as_str())
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+        .map(|name| (apidiscovery::root(group_version), name.to_string()))
+        .collect()
+}
+
+/// Delete what the aggregated APIs hold in `namespace`; how many objects were
+/// there. An API that does not answer is an error: unknown membership, never
+/// permission to finalize.
+async fn purge_aggregated(api: &ApiClient, namespace: &str, aggregated: &[String]) -> anyhow::Result<usize> {
+    let mut found = 0;
+    for gv in aggregated {
+        let doc = apidiscovery::resource_list(api, gv).await?;
+        for (root, resource) in namespaced_in(gv, &doc) {
+            let collection = format!("{root}/namespaces/{namespace}/{resource}");
+            let list = api.list(&collection).await?;
+            let items = list["items"].as_array().ok_or_else(|| anyhow::anyhow!("invalid collection {collection}"))?;
+            found += items.len();
+            for item in items.iter().filter(|i| i["metadata"]["deletionTimestamp"].is_null()) {
+                let path = format!("{collection}/{}", item["metadata"]["name"].as_str().unwrap_or(""));
+                // A backend may show objects without a uid (the registry's
+                // push-only ImageStreams): nothing to make a precondition of.
+                if item["metadata"]["uid"].as_str().is_some_and(|u| !u.is_empty()) {
+                    api.delete_observed(&path, item).await?;
+                } else {
+                    let response = api.delete(&path).await?;
+                    if response.status().as_u16() != 404 {
+                        apimachinery::api_status::check(response).await?;
+                    }
+                }
             }
         }
-        Ok(())
     }
+    Ok(found)
 }
 
 /// Drive a Terminating namespace to deletion: purge every namespaced
@@ -110,6 +120,7 @@ async fn terminate_namespace(
     api: &ApiClient,
     namespace: &str,
     resources: &[(String, String)],
+    aggregated: &[String],
     observed: &Value,
 ) -> anyhow::Result<()> {
     let mut remaining = 0usize;
@@ -134,6 +145,12 @@ async fn terminate_namespace(
     }
 
     if remaining == 0 {
+        let held = purge_aggregated(api, namespace, aggregated).await?;
+        if held > 0 {
+            debug!("Namespace {namespace} terminating: {held} aggregated object(s) deleted, checking again");
+            apimachinery::reactor::requeue_after(AGGREGATED_RECHECK);
+            return Ok(());
+        }
         // Empty — clear the finalizer; the apiserver then deletes the object.
         let body = json!({
             "apiVersion": "v1",
@@ -222,6 +239,8 @@ struct Provision<'a>(&'a NamespaceController);
 struct Terminate<'a> {
     controller: &'a NamespaceController,
     resources: Vec<(String, String)>,
+    /// Group-versions a backend serves: read when the rest is empty.
+    aggregated: Vec<String>,
 }
 #[async_trait::async_trait]
 impl Controller for Provision<'_> {
@@ -306,8 +325,69 @@ impl Controller for Terminate<'_> {
         if remaining == 0 {
             // Confirm absence with authoritative paginated reads before removing
             // the Namespace finalizer; a synced watch may still trail new writes.
-            terminate_namespace(&self.controller.api, name, &self.resources, ns).await?;
+            terminate_namespace(&self.controller.api, name, &self.resources, &self.aggregated, ns).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apidiscovery::tests::{cluster, start, until};
+
+    const NS: &str = "/api/v1/namespaces/gone";
+    const FINALIZE: &str = "PUT /api/v1/namespaces/gone/finalize";
+    const WIDGET: &str = "/apis/stub.example.com/v1/namespaces/gone/widgets/w";
+
+    fn ns(name: &str, deleting: bool) -> Value {
+        let mut v = json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name, "uid": name, "resourceVersion": "1"}});
+        if deleting {
+            v["metadata"]["deletionTimestamp"] = json!("2026-12-01T00:00:00Z");
+        }
+        v
+    }
+
+    /// #400, #401: with an aggregated API down, a new namespace still gets
+    /// its accounts and a deleted one is emptied, but not finalized.
+    #[tokio::test]
+    async fn a_backend_that_is_down_holds_only_the_finalizer() {
+        let fake = cluster();
+        let configmap = "/api/v1/namespaces/gone/configmaps/c";
+        {
+            let mut f = fake.lock().unwrap();
+            f.down.push("/apis/stub.example.com".into());
+            f.objects.insert(NS.into(), ns("gone", true));
+            f.objects.insert("/api/v1/namespaces/new".into(), ns("new", false));
+            f.objects.insert(configmap.into(), json!({"metadata": {"name": "c", "namespace": "gone", "uid": "c", "resourceVersion": "1"}}));
+        }
+        let (api, server) = start(&fake).await;
+        let task = tokio::spawn(async move { NamespaceController::new(api).run().await });
+        until(&fake, "the default ServiceAccount", |f| f.objects.contains_key("/api/v1/namespaces/new/serviceaccounts/default")).await;
+        until(&fake, "the ConfigMap deleted", |f| !f.objects.contains_key(configmap)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!fake.lock().unwrap().writes.iter().any(|w| w == FINALIZE), "finalized without reading the aggregated API");
+        task.abort();
+        server.abort();
+    }
+
+    /// An aggregated object with no uid is deleted, and only then is the
+    /// namespace finalized.
+    #[tokio::test]
+    async fn aggregated_objects_go_before_the_finalizer() {
+        let fake = cluster();
+        {
+            let mut f = fake.lock().unwrap();
+            f.objects.insert(NS.into(), ns("gone", true));
+            f.objects.insert(WIDGET.into(), json!({"metadata": {"name": "w", "namespace": "gone"}}));
+        }
+        let (api, server) = start(&fake).await;
+        let task = tokio::spawn(async move { NamespaceController::new(api).run().await });
+        until(&fake, "the namespace finalized", |f| f.writes.iter().any(|w| w == FINALIZE)).await;
+        let writes = fake.lock().unwrap().writes.clone();
+        let at = |w: &str| writes.iter().position(|x| x == w);
+        assert!(at(&format!("DELETE {WIDGET}")).is_some_and(|d| Some(d) < at(FINALIZE)), "{writes:?}");
+        task.abort();
+        server.abort();
     }
 }

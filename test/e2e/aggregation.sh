@@ -25,7 +25,14 @@
 #     front-proxy CA and headers; system:auth-delegator and the reader Role exist
 #   - an APIService claiming a built-in group (apps) changes nothing
 #   - an APIService for a missing Service is ServiceNotFound
-#   - the backend stopped: FailedDiscoveryCheck, and its requests are 503
+#   - a check that names no X-Remote-User is 401 (as sbregistry answers), so
+#     Passed means the check named system:kube-aggregator (#408)
+#   - the controller-manager deletes a namespace's aggregated objects, one
+#     without a uid included, before it finalizes the namespace
+#   - the backend stopped: FailedDiscoveryCheck, and its requests are 503;
+#     a new namespace still gets its default ServiceAccount (#401), orphan
+#     and foreground deletes complete (#407), a deleted namespace is emptied
+#     and stays Terminating until the APIService goes (#400)
 #
 # Exit status is the number of failed checks.
 mkdir -p "$PWD/tmp"
@@ -55,7 +62,9 @@ W, port, fpca = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 lock = threading.Lock()
 RES = {"kind": "APIResourceList", "apiVersion": "v1", "groupVersion": "stub.example.com/v1",
        "resources": [{"name": "widgets", "singularName": "widget", "namespaced": True, "kind": "Widget",
-                      "verbs": ["get", "list", "watch", "create"]}]}
+                      "verbs": ["get", "list", "watch", "create", "delete"]}]}
+# What namespace `doomed` holds: like a push-only ImageStream, no uid.
+DOOMED = ["d0"]
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
@@ -89,12 +98,24 @@ class H(http.server.BaseHTTPRequestHandler):
                 line = (json.dumps({"type": "ADDED", "object": {"kind": "Widget", "metadata": {"name": f"w{i}"}}}) + "\n").encode()
                 self.wfile.write(b"%x\r\n%s\r\n" % (len(line), line)); self.wfile.flush()
             self.wfile.write(b"0\r\n\r\n"); return
+        if self.path.startswith("/apis/stub.example.com/v1/namespaces/doomed/widgets"):
+            return self.send(200, {"kind": "WidgetList", "apiVersion": "stub.example.com/v1", "metadata": {"resourceVersion": "1"},
+                                   "items": [{"metadata": {"name": n, "namespace": "doomed"}} for n in DOOMED]})
         if self.path.startswith("/apis/stub.example.com/v1/namespaces/default/widgets"):
             return self.send(200, {"kind": "WidgetList", "apiVersion": "stub.example.com/v1", "metadata": {},
                                    "items": [{"metadata": {"name": "w0"}}]})
         if self.path.split("?")[0] == "/apis/stub.example.com/v1":
+            if not self.headers.get("X-Remote-User"):
+                return self.send(401, {"kind": "Status", "code": 401, "message": "the front proxy named no X-Remote-User"})
             return self.send(200, RES)
         self.send(404, {"kind": "Status", "code": 404})
+    def do_DELETE(self):
+        self.record()
+        name = self.path.split("?")[0].rsplit("/", 1)[1]
+        if "/namespaces/doomed/widgets/" not in self.path or name not in DOOMED:
+            return self.send(404, {"kind": "Status", "code": 404})
+        DOOMED.remove(name)
+        self.send(200, {"kind": "Status", "status": "Success"})
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.record(body)
@@ -245,10 +266,68 @@ await "a missing Service: ServiceNotFound" v1.gone.example.com \
 k GET /apis/gone.example.com/v1/things >/dev/null
 [ "$(cat "$W/code")" = 503 ] && pass "its requests: 503" || fail "unavailable APIService request: $(cat "$W/code")"
 
+# The controller-manager, with the backend up: namespace `doomed` holds a
+# widget without a uid; it goes, then the namespace.
+start_controller_manager
+gone() { # <what> <path> <seconds>
+  for _ in $(seq $(($3 * 2))); do
+    k GET "$2" >/dev/null; [ "$(cat "$W/code")" = 404 ] && { pass "$1"; return; }
+    sleep 0.5
+  done
+  fail "$1: still there after $3 s: $(head -c 400 "$W/out")"
+}
+there() { # <what> <path> <seconds>
+  for _ in $(seq $(($3 * 2))); do
+    k GET "$2" >/dev/null; [ "$(cat "$W/code")" = 200 ] && { pass "$1"; return; }
+    sleep 0.5
+  done
+  fail "$1: not within $3 s: $(cat "$W/code")"
+}
+newns() { k POST /api/v1/namespaces "{\"apiVersion\":\"v1\",\"kind\":\"Namespace\",\"metadata\":{\"name\":\"$1\"}}" >/dev/null; }
+newns doomed
+there "a namespace gets its default ServiceAccount" /api/v1/namespaces/doomed/serviceaccounts/default 30
+k DELETE /api/v1/namespaces/doomed >/dev/null
+gone "a deleted namespace goes, its aggregated objects first" /api/v1/namespaces/doomed 60
+[ "$(grep '"DELETE"' "$W/stub.jsonl" | tail -1 | jq_ 'd["path"].split("?")[0].endswith("/namespaces/doomed/widgets/d0") and d["user"]=="system:kube-controller-manager"')" = True ] \
+  && pass "the backend was asked to delete the widget without a uid" || fail "aggregated delete: $(grep '"DELETE"' "$W/stub.jsonl" | tail -1)"
+
 # The backend goes away.
 kill "$STUB"; wait "$STUB" 2>/dev/null
 await "backend stopped: FailedDiscoveryCheck" v1.stub.example.com \
   '[c for c in d["status"]["conditions"] if c["type"]=="Available"][0]["reason"]=="FailedDiscoveryCheck"'
 k GET /apis/stub.example.com/v1/namespaces/default/widgets >/dev/null
 [ "$(cat "$W/code")" = 503 ] && pass "…and its requests are 503" || fail "after stop: $(cat "$W/code")"
+
+# …and the rest of the cluster does not notice.
+newns after
+there "backend down: a new namespace gets its default ServiceAccount" /api/v1/namespaces/after/serviceaccounts/default 30
+DEPS=/apis/apps/v1/namespaces/after/deployments RSS=/apis/apps/v1/namespaces/after/replicasets
+for p in Orphan Foreground; do
+  d=$(echo "$p" | tr A-Z a-z)
+  k POST $DEPS "{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\",\"metadata\":{\"name\":\"$d\"},\"spec\":{\"replicas\":1,
+    \"selector\":{\"matchLabels\":{\"app\":\"$d\"}},\"template\":{\"metadata\":{\"labels\":{\"app\":\"$d\"}},
+    \"spec\":{\"containers\":[{\"name\":\"c\",\"image\":\"pause\"}]}}}}" >/dev/null
+  rs=
+  for _ in $(seq 60); do
+    rs=$(k GET "$RSS?labelSelector=app%3D$d" | jq_ 'd["items"][0]["metadata"]["name"]'); [ -n "$rs" ] && break; sleep 0.5
+  done
+  [ -n "$rs" ] || { fail "backend down: Deployment $d made no ReplicaSet"; continue; }
+  k DELETE "$DEPS/$d" "{\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"propagationPolicy\":\"$p\"}" >/dev/null
+  gone "backend down: a delete with $p completes" "$DEPS/$d" 60
+  if [ "$p" = Orphan ]; then
+    [ "$(k GET "$RSS/$rs" | jq_ 'not d["metadata"].get("ownerReferences")')" = True ] \
+      && pass "…its ReplicaSet kept, without the reference" || fail "orphaned ReplicaSet: $(cat "$W/code") $(head -c 300 "$W/out")"
+  else
+    gone "…its ReplicaSet gone" "$RSS/$rs" 5
+  fi
+done
+k DELETE /api/v1/namespaces/after >/dev/null
+first=$(k GET /api/v1/namespaces/after | jq_ 'd["metadata"]["deletionTimestamp"]')
+gone "backend down: a deleted namespace is emptied" /api/v1/namespaces/after/configmaps/kube-root-ca.crt 60
+sleep 2; k DELETE /api/v1/namespaces/after >/dev/null
+[ "$(k GET /api/v1/namespaces/after | jq_ 'd["metadata"]["deletionTimestamp"]')" = "$first" ] && [ -n "$first" ] \
+  && pass "…and stays Terminating, its deletionTimestamp unmoved by a second DELETE" || fail "namespace after: $(cat "$W/code") $first $(head -c 300 "$W/out")"
+k DELETE /apis/apiregistration.k8s.io/v1/apiservices/v1.stub.example.com >/dev/null
+k DELETE /apis/apiregistration.k8s.io/v1/apiservices/v1.gone.example.com >/dev/null
+gone "the APIServices deleted: the namespace goes" /api/v1/namespaces/after 60
 report

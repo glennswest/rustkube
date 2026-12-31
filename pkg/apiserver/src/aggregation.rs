@@ -401,6 +401,11 @@ async fn check(
     aggregator: &Aggregator,
     api: &ApiService,
 ) -> (bool, &'static str, String, Option<Vec<Value>>) {
+    // An APIService claiming a built-in group is ignored (`claims`), and says
+    // so: the controller-manager walks what is not served by a backend.
+    if aggregator.builtin.contains(&api.group) {
+        return (true, "Local", "Local APIServices are always available".into(), None);
+    }
     let (base, client) = match aggregator.endpoint(storage, api).await {
         Ok(e) => e,
         Err(Unreachable::Local) => return (true, "Local", "Local APIServices are always available".into(), None),
@@ -408,7 +413,7 @@ async fn check(
         Err(Unreachable::Other(m)) => return (false, "FailedDiscoveryCheck", m, None),
     };
     let url = format!("{base}/apis/{}/{}", api.group, api.version);
-    let request = client.get(&url).header(header::ACCEPT, "application/json").timeout(CHECK_TIMEOUT);
+    let request = client.get(&url).headers(check_headers()).timeout(CHECK_TIMEOUT);
     match request.send().await {
         Ok(r) if r.status().is_success() => {
             let resources = match r.bytes().await {
@@ -420,6 +425,18 @@ async fn check(
         Ok(r) => (false, "FailedDiscoveryCheck", format!("failing or missing response from {url}: bad status from {url}: {}", r.status().as_u16()), None),
         Err(e) => (false, "FailedDiscoveryCheck", format!("failing or missing response from {url}: {}", error_chain(&e)), None),
     }
+}
+
+/// What a check is asked as: upstream's available_controller names
+/// `system:kube-aggregator` in `system:masters`. A backend that takes the
+/// front-proxy certificate only with a user (sbregistry) answered a check
+/// that named nobody 401, and so never became Available (#408).
+fn check_headers() -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+    h.insert("x-remote-user", HeaderValue::from_static("system:kube-aggregator"));
+    h.insert("x-remote-group", HeaderValue::from_static("system:masters"));
+    h
 }
 
 /// The `resources` of a backend's `APIResourceList`, or `None` when the
@@ -679,6 +696,25 @@ mod tests {
         no_status["status"] = Value::Null;
         assert!(!ApiService::parse(&no_status).unwrap().available, "no condition yet: not available");
         assert!(ApiService::parse(&json!({"spec": {"version": "v1"}})).is_none());
+    }
+
+    #[test]
+    fn a_check_names_the_aggregator() {
+        let h = check_headers();
+        assert_eq!(h["x-remote-user"], "system:kube-aggregator");
+        assert_eq!(h["x-remote-group"], "system:masters");
+    }
+
+    #[tokio::test]
+    async fn a_claim_on_a_builtin_group_is_local() {
+        let storage = ResourceStorage::new(Arc::new(crate::test_store::MemStore::default()));
+        let agg = Aggregator::new(None);
+        let apps = ApiService::parse(&api("apps", "v1", true, 1, 1)).unwrap();
+        let (ok, reason, ..) = check(&storage, &agg, &apps).await;
+        assert!(ok);
+        assert_eq!(reason, "Local");
+        let other = ApiService::parse(&api("x.example.com", "v1", true, 1, 1)).unwrap();
+        assert_eq!(check(&storage, &agg, &other).await.1, "ServiceNotFound");
     }
 
     #[test]
